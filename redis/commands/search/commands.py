@@ -472,7 +472,8 @@ class SearchCommands:
 
     def _parse_profile_unified(self, res, **kwargs):
         """Parse FT.PROFILE into ``(result, ProfileInformation)`` with
-        the profile_data normalised to a dict on >= 7.9.0 servers.
+        the profile_data normalised to the RESP3 dict shape on >= 7.9.0
+        servers.
         """
         query = kwargs["query"]
         if isinstance(query, AggregateRequest):
@@ -489,7 +490,8 @@ class SearchCommands:
 
         profile_data = res[1]
         # >= 7.9.0 servers return a flat ``[key, value, ...]`` list at the
-        # top level; convert to dict to match the RESP3 profile shape.
+        # top level; convert it, and the shard and coordinator profiles
+        # under it, to the RESP3 profile shape.
         # < 7.9.0 servers return a list-of-pairs whose first element is
         # itself a list — leave as-is.
         if (
@@ -497,9 +499,81 @@ class SearchCommands:
             and profile_data
             and isinstance(profile_data[0], (str, bytes))
         ):
-            profile_data = pairs_to_dict(profile_data, decode_keys=True)
+            profile_data = self._profile_pairs_to_dict(profile_data)
 
         return result, ProfileInformation(profile_data)
+
+    # FT.PROFILE keys whose values RESP3 returns as maps, and RESP2 as flat
+    # ``[key, value, ...]`` lists.
+    _PROFILE_MAP_KEYS = frozenset(
+        {"Coordinator", "Iterators profile", "Child iterator"}
+    )
+
+    # FT.PROFILE keys whose values RESP3 returns as lists of maps, and RESP2 as
+    # lists of flat ``[key, value, ...]`` lists.
+    _PROFILE_MAP_LIST_KEYS = frozenset(
+        {
+            "Shards",
+            "Child iterators",
+            "Result processors profile",
+            "Field loads profile",
+        }
+    )
+
+    # FT.PROFILE keys whose values RESP3 returns as doubles, and RESP2 as bulk
+    # strings.
+    _PROFILE_FLOAT_KEYS = frozenset(
+        {
+            "Total profile time",
+            "Parsing time",
+            "Workers queue time",
+            "Pipeline creation time",
+            "Total GIL time",
+            "Coordinator dispatch time [ms]",
+            "Total Coordinator time",
+            "Post Processing time",
+            "Coordinator queue time",
+            "Time",
+            "GIL-Time",
+            "Async wait time",
+            "Shard-Wait-Time",
+            "Row-Convert-Time",
+            "Reply-Free-Time",
+        }
+    )
+
+    @staticmethod
+    def _profile_pairs_to_dict(pairs):
+        """Convert a RESP2 flat ``[key, value, ...]`` FT.PROFILE list into the
+        dict RESP3 returns, with nested profiles converted the same way,
+        strings decoded and doubles converted to ``float``.
+        """
+        result = {}
+        for i in range(0, len(pairs) - 1, 2):
+            key = str_if_bytes(pairs[i])
+            value = pairs[i + 1]
+            if key in SearchCommands._PROFILE_MAP_KEYS and isinstance(value, list):
+                value = SearchCommands._profile_pairs_to_dict(value)
+            elif key in SearchCommands._PROFILE_MAP_LIST_KEYS and isinstance(
+                value, list
+            ):
+                # Items that are not lists (``None`` for a missing child
+                # iterator) are kept.
+                value = [
+                    SearchCommands._profile_pairs_to_dict(item)
+                    if isinstance(item, list)
+                    else SearchCommands._to_string_recursive(item)
+                    for item in value
+                ]
+            else:
+                value = SearchCommands._to_string_recursive(value)
+                if key in SearchCommands._PROFILE_FLOAT_KEYS and isinstance(value, str):
+                    try:
+                        value = float(value)
+                    except ValueError:
+                        pass
+            result[key] = value
+        return result
 
     def _parse_config_get_unified(self, res, **kwargs):
         if not res:

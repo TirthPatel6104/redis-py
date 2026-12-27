@@ -318,9 +318,14 @@ RediSearch Commands
      - ``result.rows``
      - ``result.total``, ``result.rows``, ``result.warnings``
    * - ``FT.PROFILE``
-     - Returns parsed result plus ``ProfileInformation``.
+     - Returns parsed result plus ``ProfileInformation``. On Redis 7.9 and
+       later, each shard profile and the coordinator profile become dicts
+       with ``float`` timing values and decoded strings, matching RESP3.
+
+       This is a breaking change for callers that read the shard profiles
+       as flat lists: unified RESP2 responses returned them that way before.
      - ``(result, ProfileInformation(list_data))``
-     - ``(result, ProfileInformation(profile_data))``
+     - ``(result, ProfileInformation({"Shards": [{"Total profile time": 0.4, ...}], "Coordinator": {}}))``
    * - ``FT.HYBRID``
      - Returns ``HybridResult``; result field values and warnings stay bytes by default.
      - ``HybridResult(..., results=[{"field": b"value"}])``

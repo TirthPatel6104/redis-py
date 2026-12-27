@@ -89,6 +89,20 @@ def _search_total(client, result):
     return result["total_results"]
 
 
+def _profile_shape(value):
+    """
+    Return FT.PROFILE data with every ``float`` replaced by the ``float`` type,
+    so profiles from different runs compare equal when only timings differ.
+    """
+    if isinstance(value, dict):
+        return {k: _profile_shape(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_profile_shape(v) for v in value]
+    if isinstance(value, float):
+        return float
+    return value
+
+
 # Languages RediSearch analyses with a Snowball stemmer.  For each case the
 # document stores ``doc_word`` (inside ``text``) and the query uses a different
 # surface form that shares the same stem in that language but NOT in English --
@@ -3546,6 +3560,60 @@ class TestProfile(SearchTestsBase):
 
             assert isinstance(res, dict)
             assert len(res["Results"]["results"]) == 2  # check also the search result
+
+    @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @pytest.mark.fixed_client
+    @skip_if_redis_enterprise()
+    @skip_if_server_version_lt("7.9.0")
+    @pytest.mark.parametrize("decode_responses", [True, False])
+    @pytest.mark.parametrize("aggregate", [False, True], ids=["search", "aggregate"])
+    def test_profile_unified_resp2_matches_resp3(
+        self, request, stack_url, decode_responses, aggregate
+    ):
+        decoded_client = _get_client(
+            redis.Redis, request, from_url=stack_url, decode_responses=True
+        )
+        decoded_client.flushdb()
+        decoded_client.ft().create_index((TextField("t"),))
+        decoded_client.hset("1", "t", "hello")
+        decoded_client.hset("2", "t", "2024")
+        self.waitForIndex(decoded_client, "idx")
+
+        infos = {}
+        for protocol in (2, 3):
+            client = _get_client(
+                redis.Redis,
+                request,
+                from_url=stack_url,
+                protocol=protocol,
+                legacy_responses=False,
+                decode_responses=decode_responses,
+            )
+            if aggregate:
+                query = aggregations.AggregateRequest("*").load("t")
+            else:
+                query = Query("hello|2024").no_content()
+            _, profile = client.ft().profile(query)
+            infos[protocol] = profile.info
+
+        info = infos[2]
+        shard = info["Shards"][0]
+        assert isinstance(shard, dict)
+        assert isinstance(shard["Total profile time"], float)
+        assert info["Coordinator"] == {}
+        processors = shard["Result processors profile"]
+        assert all(isinstance(rp["Time"], float) for rp in processors)
+        if aggregate:
+            loader = next(rp for rp in processors if "Field loads profile" in rp)
+            assert loader["Field loads profile"][0]["Field"] == "t"
+        else:
+            children = shard["Iterators profile"]["Child iterators"]
+            # Only timing values become floats; the numeric-looking term stays
+            # a string.
+            assert {child["Term"] for child in children} == {"hello", "2024"}
+        # Timing values differ between runs, so compare them by type.
+        assert _profile_shape(infos[2]) == _profile_shape(infos[3])
 
     @pytest.mark.redismod
     @pytest.mark.onlynoncluster
